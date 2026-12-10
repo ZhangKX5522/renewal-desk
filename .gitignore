@@ -1,0 +1,31 @@
+# macOS, Xcode and Python build products
+.DS_Store
+/build/
+/DerivedData/
+xcuserdata/
+*.xcuserstate
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local device configuration, installation archives and signing material
+target.json
+.env
+.env.*
+*.ipa
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.pfx
+*.cer
+*.pem
+*.key
+*.keychain-db
+
+# Local worker data and previously extracted app icons
+/apps/
+/Artwork/
+/InstallTransactions/
+/schedule.json
+/Resources/Atlas.png
+/Resources/PiliNara.png
