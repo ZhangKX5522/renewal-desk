@@ -68,7 +68,7 @@ struct Dashboard: View {
                             Label("刷新", systemImage: "arrow.clockwise")
                         }
                         .buttonStyle(.bordered).controlSize(.large)
-                        .help("核对 iPhone 的应用列表，取消跟踪已卸载的应用（⌘R）。")
+                        .help("核对 iPhone 的应用列表：自动发现同团队签名应用，并取消跟踪已卸载的应用（⌘R）。")
                         .accessibilityIdentifier("refreshApps")
                         .disabled(store.busy)
                         Button { store.renew() } label: {
@@ -208,7 +208,7 @@ struct Overview: View {
                 Button { store.chooseIPA() } label: { Label("安装 IPA", systemImage: "plus") }
                     .accessibilityIdentifier("importIPA").disabled(store.busy)
             }.padding(.top, sorted.first?.expiration == nil ? 0 : 24).padding(.bottom, 12)
-            if sorted.isEmpty { Text("选择一个 IPA，预览并安装到 iPhone 后即可管理续签。").foregroundStyle(Ink.muted).padding(.vertical, 20) }
+            if sorted.isEmpty { Text("选择一个 IPA 安装，或点击右上角「刷新」自动探测 iPhone 上的同团队应用。").foregroundStyle(Ink.muted).padding(.vertical, 20) }
             ForEach(sorted) { app in
                 Divider()
                 AppRow(app: app, now: now, event: data.events.first { $0.app_id == app.id }, show: { showDetails(app) })

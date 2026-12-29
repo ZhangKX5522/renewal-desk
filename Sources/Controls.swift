@@ -3,6 +3,7 @@ import SwiftUI
 
 func eventStyle(_ state: String, source: String? = nil) -> (String, String, Color) {
     switch state {
+    case "discovered": return ("已自动纳管", "plus.circle", Ink.jade)
     case "untracked": return ("已取消跟踪", "minus.circle", Ink.muted)
     case "installed": return ("已安装", "iphone.gen3", Ink.jade)
     case "renewed": return ("已续签", "checkmark.seal.fill", Ink.jade)
@@ -114,6 +115,8 @@ struct AppDetail: View {
             Divider()
             Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 13) {
                 detail("应用版本", "\(app.version)（\(app.build)）")
+                detail("管理方式", app.signing_recipe == "profile-v1" ? "自动发现（描述文件续期）" : "完整 IPA 重签")
+                if let ext = app.extensions, ext > 0 { detail("应用扩展", "\(ext) 个") }
                 detail("签名到期", Clock.label(app.expiration, detail: true))
                 if let source = app.expirySource { detail("有效期来源", source) }
                 detail("应用标识", app.id)

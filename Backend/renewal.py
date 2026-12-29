@@ -221,8 +221,88 @@ def check_version(current, record):
         raise RenewalError("手机上的版本或安装类型已改变，已保留设备上的应用。")
 
 
+def has_archive(record):
+    return isinstance(record, dict) and bool(record.get("sha256")) and record.get("signing_recipe") != "profile-v1"
+
+
 def archive_path(folder, record):
     return folder / (record["sha256"] + ".ipa" if record.get("versionedArchive") else "Original.ipa")
+
+
+def adopt_discovered(data_dir, item):
+    """Add an auto-discovered same-team app on the iPhone to managed records."""
+    import base64
+    import app_artwork
+
+    require_target()
+    bundle = valid_bundle(item.get("id"))
+    folder = data_dir / "apps" / bundle
+    if folder.is_symlink() or (folder / "app.json").exists():
+        return None
+    if (data_dir / "InstallTransactions" / (bundle + ".json")).exists():
+        return None
+
+    previous = _read_record(folder / "inactive.json")
+    version = str(item.get("version") or "1.0")
+    build = str(item.get("build") or "1")
+    name = str(item.get("name") or bundle)
+    expires = str(item["expires"])
+    issued = str(item.get("issued") or expires)
+    profile_uuid = str(item.get("profile") or "")
+
+    # If a previously untracked local IPA matches the exact version/build back on device, reactivate full IPA management.
+    if (previous and matches_target(previous) and has_archive(previous)
+            and previous.get("version") == version and previous.get("build") == build):
+        archived = archive_path(folder, previous)
+        if archived.is_file() and digest(archived) == previous["sha256"]:
+            reactivated = dict(previous)
+            reactivated.update(
+                name=name,
+                expires=expires,
+                issued=issued,
+                profile=profile_uuid or previous.get("profile", ""),
+                expirySource="设备描述文件（自动发现）",
+            )
+            if item.get("installation_url"):
+                reactivated["installation_url"] = item["installation_url"]
+            write_record(folder, reactivated)
+            (folder / "inactive.json").unlink(missing_ok=True)
+            return reactivated
+
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record = dict(
+        id=bundle,
+        name=name,
+        version=version,
+        build=build,
+        team=TEAM,
+        device=DEVICE,
+        signing_recipe="profile-v1",
+        source_id=bundle,
+        source_team=TEAM,
+        expires=expires,
+        issued=issued,
+        profile=profile_uuid,
+        expirySource="设备描述文件（自动发现）",
+        extensions=int(item.get("extensions") or 0),
+        profile_targets=item.get("profile_targets") or [{"id": bundle, "capabilities": {}}],
+        cert_fingerprints=list(item.get("cert_fingerprints") or []),
+    )
+    if item.get("installation_url"):
+        record["installation_url"] = item["installation_url"]
+    if previous and previous.get("source_aliases"):
+        record["source_aliases"] = list(previous["source_aliases"])
+    icon_b64 = item.get("icon_png_b64")
+    if isinstance(icon_b64, str) and icon_b64:
+        try:
+            icon_sha = app_artwork.cache_device_icon(data_dir, base64.b64decode(icon_b64))
+            if icon_sha:
+                record["device_icon_sha256"] = icon_sha
+        except (ValueError, OSError):
+            pass
+    write_record(folder, record)
+    (folder / "inactive.json").unlink(missing_ok=True)
+    return record
 
 
 def commit_import(entry, target, record):
@@ -234,9 +314,9 @@ def commit_import(entry, target, record):
     if previous is None:
         raise RenewalError("应用目录中缺少可核实的记录。")
     active = (target / "app.json").exists()
-    if active and previous["sha256"] == record["sha256"]:
+    if active and previous.get("sha256") == record["sha256"]:
         raise RenewalError("这个 IPA 已在续签列表中。")
-    if active and (previous["version"], previous["build"]) == (record["version"], record["build"]):
+    if active and has_archive(previous) and (previous["version"], previous["build"]) == (record["version"], record["build"]):
         raise RenewalError("这个版本已在续签列表中。请在手机上更新后导入对应版本。")
     if "source_id" in previous:
         prior = [previous["source_id"], previous.get("source_team")]
@@ -247,7 +327,7 @@ def commit_import(entry, target, record):
     # Readers keep using the previous pin until the metadata is atomically replaced.
     record["versionedArchive"] = True
     saved = archive_path(target, record)
-    old = archive_path(target, previous)
+    old = archive_path(target, previous) if has_archive(previous) else None
     (entry / "Original.ipa").replace(saved)
     try:
         write_record(target, record)
@@ -256,7 +336,7 @@ def commit_import(entry, target, record):
             saved.unlink(missing_ok=True)
         raise
     try:
-        if old != saved:
+        if old and old != saved:
             old.unlink(missing_ok=True)
         (target / "inactive.json").unlink(missing_ok=True)
     except OSError:
@@ -394,6 +474,54 @@ def prepare_app(work, ipa, record, source, profile):
     return app
 
 
+def _renew_profile_only(folder, record, current, previous, now):
+    import device_inventory
+
+    if not current.get("builtByDeveloper"):
+        raise RenewalError("手机上的应用安装类型已改变，已保留设备上的应用。")
+    targets = record.get("profile_targets") or [{"id": record["id"], "capabilities": {}}]
+    expected_certs = {c.upper() for c in (record.get("cert_fingerprints") or []) if isinstance(c, str)}
+    with tempfile.TemporaryDirectory(prefix="signwatch-profile-") as tmp:
+        work = Path(tmp)
+        profile_files = []
+        profiles = []
+        for idx, target in enumerate(targets):
+            sub_dir = work / f"target-{idx}"
+            sub_dir.mkdir()
+            bundle = valid_bundle(target["id"])
+            caps = target.get("capabilities") if isinstance(target.get("capabilities"), dict) else None
+            source, profile = new_profile(sub_dir, {"id": bundle}, caps or None)
+            new_certs = {hashlib.sha1(c).hexdigest().upper() for c in profile.get("DeveloperCertificates") or []}
+            if expected_certs and not (expected_certs & new_certs):
+                raise RenewalError("当前 Mac 签名证书已更换，无法仅刷新描述文件；请重新构建安装或导入新的已签名 IPA。")
+            expiry = profile["ExpirationDate"].replace(tzinfo=UTC)
+            if expiry <= now:
+                raise RenewalError("Xcode 返回的描述文件已经到期，请检查 Xcode 账户。")
+            profile_files.append(source)
+            profiles.append(profile)
+        earliest = min(profiles, key=lambda p: p["ExpirationDate"])
+        earliest_expiry = earliest["ExpirationDate"].replace(tzinfo=UTC)
+        if earliest_expiry <= previous:
+            return {"status": "current", "message": "已验证手机上的版本。Xcode 尚未提供更晚的有效期。"}
+        installed_uuids = device_inventory.install_profiles(profile_files)
+        expected_uuids = {str(p["UUID"]) for p in profiles if p.get("UUID")}
+        if not expected_uuids <= installed_uuids:
+            raise RenewalError("描述文件已发送但未能在 iPhone 上核实，请保持解锁连接后重试。")
+        main_profile = profiles[0]
+        record.update(
+            expires=earliest_expiry.isoformat(),
+            issued=timestamp(main_profile["CreationDate"]),
+            profile=str(main_profile["UUID"]),
+            expirySource="设备描述文件（已续期）",
+            version=str(current.get("version") or record["version"]),
+            build=str(current.get("bundleVersion") or record["build"]),
+        )
+        if current.get("url"):
+            record["installation_url"] = current["url"]
+        write_record(folder, record)
+    return {"status": "renewed", "message": "已更新 iPhone 上的描述文件并验证有效期。"}
+
+
 def renew(data_dir, app_id, manual):
     try:
         require_target()
@@ -408,6 +536,8 @@ def renew(data_dir, app_id, manual):
         current = installed(app_id)
         if not current:
             return {"status": "absent", "message": "iPhone 上未找到该应用，已跳过。"}
+        if record.get("signing_recipe") == "profile-v1":
+            return _renew_profile_only(folder, record, current, previous, now)
         check_version(current, record)
         with tempfile.TemporaryDirectory(prefix="signwatch-") as tmp:
             work = Path(tmp)

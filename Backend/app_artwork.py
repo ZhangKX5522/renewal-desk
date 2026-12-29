@@ -1,4 +1,5 @@
 """Read the main iOS app's primary icon from an IPA without unpacking its payload."""
+import hashlib
 from pathlib import Path
 import os
 import plistlib
@@ -223,3 +224,47 @@ def cached_icon(data_dir, ipa, checksum):
     except OSError:
         pass
     return None
+
+
+def cache_device_icon(data_dir, png_bytes):
+    """Normalize and cache a PNG icon fetched directly from SpringBoard on the paired iPhone."""
+    if not isinstance(png_bytes, (bytes, bytearray)) or not 0 < len(png_bytes) <= MAX_PNG:
+        return None
+    dimensions = png_dimensions(bytes(png_bytes[:128]))
+    if not dimensions or not bytes(png_bytes).endswith(END):
+        return None
+    folder = Path(data_dir) / "Artwork" / "v1"
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            work = Path(tmp)
+            source = work / "input.png"
+            output = work / "result.png"
+            source.write_bytes(png_bytes)
+            resize = ["-Z", "512"] if max(dimensions) > 512 else []
+            result = subprocess.run(["/usr/bin/sips", "-s", "format", "png", *resize,
+                                     str(source), "--out", str(output)], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            if result.returncode or not output.is_file() or not 0 < output.stat().st_size <= MAX_PNG:
+                return None
+            normalized_bytes = output.read_bytes()
+            if (normalized_bytes[12:16] != b"IHDR" or not png_dimensions(normalized_bytes[:128])
+                    or not normalized_bytes.endswith(END)):
+                return None
+            digest = hashlib.sha256(normalized_bytes).hexdigest()
+            destination = folder / f"device-{digest}.png"
+            if not destination.is_file():
+                os.replace(output, destination)
+            return digest
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def cached_device_icon(data_dir, digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return None
+    image = Path(data_dir) / "Artwork" / "v1" / f"device-{digest}.png"
+    try:
+        return str(image) if image.is_file() else None
+    except OSError:
+        return None

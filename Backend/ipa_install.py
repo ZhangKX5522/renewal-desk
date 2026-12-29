@@ -68,7 +68,7 @@ def _target(data_dir, info, sha):
         if (_identities(app) == (source, team) or [source, team] in app.get("source_aliases", [])
                 or (app["id"] == source and team == r.TEAM)):
             matches.append(app)
-        elif app["sha256"] == sha:
+        elif app.get("sha256") and app["sha256"] == sha:
             pin = r.archive_path(data_dir / "apps" / app["id"], app)
             if pin.is_file() and r.digest(pin) == sha:
                 matches.append(app)
@@ -194,6 +194,7 @@ def _plan(data_dir, info, sha):
         summary["can_install"] = True
         summary["reason"] = ("将尝试完成上次安装并验证手机上的应用。" if transaction else
                              "已核实手机上的团队签名。确认后将覆盖当前安装，并纳入自动续签。" if adoption else
+                             "将在原应用上升级为完整 IPA 管理并接手续签。" if record and record.get("signing_recipe") == "profile-v1" else
                              "将使用独立的应用标识安装，并加入自动续签。" if action == "install" and target != info["source_id"] else
                              {"install": "安装后加入自动续签。", "update": "将在原应用上更新并接手续签。",
                               "reinstall": "将覆盖安装同一版本并更新续签记录。"}[action])
@@ -322,7 +323,7 @@ def _finalize(data_dir, tx):
         if r.digest(r.archive_path(folder, record)) != record["sha256"]:
             raise r.RenewalError("暂存的 IPA 校验失败，请重新选择安装包。")
         r.write_record(folder, record)
-        if previous:
+        if previous and r.has_archive(previous):
             old = r.archive_path(folder, previous)
             if old != r.archive_path(folder, record):
                 try:
@@ -365,7 +366,7 @@ def _discard_unpinned(data_dir, candidate):
     folder = data_dir / "apps" / candidate["id"]
     active = r.stored_record(folder)
     path = r.archive_path(folder, candidate)
-    if not pending(data_dir, candidate["id"]) and (not active or r.archive_path(folder, active) != path):
+    if not pending(data_dir, candidate["id"]) and (not active or not r.has_archive(active) or r.archive_path(folder, active) != path):
         path.unlink(missing_ok=True)
 
 

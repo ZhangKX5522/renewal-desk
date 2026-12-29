@@ -5,7 +5,8 @@ import UniformTypeIdentifiers
 
 struct ManagedApp: Decodable, Identifiable {
     let id, name, version, build, team, device: String
-    let expires, expirySource, icon_path: String?
+    let expires, expirySource, icon_path, signing_recipe: String?
+    let extensions: Int?
     var expiration: Date? { Clock.parse(expires) }
 }
 

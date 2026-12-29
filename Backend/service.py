@@ -227,7 +227,12 @@ def snapshot():
     apps = renewal.list_apps(DATA)
     for app in apps:
         folder = DATA / "apps" / app["id"]
-        app["icon_path"] = app_artwork.cached_icon(DATA, renewal.archive_path(folder, app), app["sha256"])
+        if renewal.has_archive(app):
+            app["icon_path"] = app_artwork.cached_icon(DATA, renewal.archive_path(folder, app), app["sha256"])
+        elif app.get("device_icon_sha256"):
+            app["icon_path"] = app_artwork.cached_device_icon(DATA, app["device_icon_sha256"])
+        else:
+            app["icon_path"] = None
     return {"ok": True, "apps": apps, "schedule": schedule,
             "events": state["events"], "running": busy, "background_loaded": job_loaded(LABEL)}
 
@@ -291,22 +296,24 @@ def install_ipa(path, token):
 
 
 def refresh_inventory():
-    """Explicit read-only device sync; only a verified removal may retire a local pin."""
+    """Explicit device sync: reconcile removed managed apps and discover unmanaged same-team apps."""
     import device_inventory
 
     with locked(DATA / ".work.lock", wait=False) as available:
         if not available:
             raise RuntimeError("另一项任务正在执行，完成后可刷新应用列表。")
         apps = renewal.list_apps(DATA)
-        if not apps:
-            return [], "当前没有受管应用。"
+        pending = {receipt.stem for receipt in (DATA / "InstallTransactions").glob("*.json")}
+        exclude_discovery = {app["id"] for app in apps} | pending
         try:
-            installed = device_inventory.installed_ids(tuple(app["id"] for app in apps))
+            installed, discovered = device_inventory.sync_snapshot(
+                tuple(app["id"] for app in apps),
+                exclude_discovery=exclude_discovery,
+            )
         except (renewal.RenewalError, OSError) as exc:
             raise RuntimeError(f"刷新未完成，已保留受管记录。{exc}") from exc
 
         events = []
-        pending = {receipt.stem for receipt in (DATA / "InstallTransactions").glob("*.json")}
         deferred = 0
         for app in apps:
             if app["id"].casefold() in installed:
@@ -326,15 +333,52 @@ def refresh_inventory():
             event.update(date=iso(now_timestamp()), source="device", app_id=app["id"], name=app["name"])
             record(event)
             events.append(event)
+
+        added = 0
+        for item in discovered:
+            try:
+                adopted = renewal.adopt_discovered(DATA, item)
+                if not adopted:
+                    continue
+                added += 1
+                mode_note = "已恢复原有 IPA 管理" if renewal.has_archive(adopted) else "已按描述文件模式自动纳入续签"
+                event = {
+                    "date": iso(now_timestamp()),
+                    "source": "device",
+                    "app_id": adopted["id"],
+                    "name": adopted["name"],
+                    "status": "discovered",
+                    "message": f"发现同团队签名应用 v{adopted['version']}（{adopted['build']}），{mode_note}。",
+                }
+            except (OSError, renewal.RenewalError, ValueError, KeyError) as exc:
+                event = {
+                    "date": iso(now_timestamp()),
+                    "source": "device",
+                    "app_id": str(item.get("id") or ""),
+                    "name": str(item.get("name") or item.get("id") or "未知应用"),
+                    "status": "error",
+                    "message": "发现了同团队应用，但未能纳入管理。",
+                    "detail": str(exc)[-3000:],
+                }
+            record(event)
+            events.append(event)
+
         removed = sum(event["status"] == "untracked" for event in events)
-        message = f"已核对 {len(apps)} 个应用。"
+        errors = sum(event["status"] == "error" for event in events)
+        if not apps and not added and not errors:
+            return events, "当前没有受管应用，未在 iPhone 上发现同团队签名应用。"
+        parts = []
+        if apps:
+            parts.append(f"已核对 {len(apps)} 个应用。")
+        if added:
+            parts.append(f"新发现并纳管 {added} 个同团队应用。")
         if removed:
-            message += f"已取消跟踪 {removed} 个已卸载的应用。"
+            parts.append(f"已取消跟踪 {removed} 个已卸载的应用。")
         if deferred:
-            message += f"{deferred} 个应用待确认，已保留管理记录。"
-        if len(events) > removed:
-            message += "部分记录更新失败，请查看检查记录。"
-        return events, message
+            parts.append(f"{deferred} 个应用待确认，已保留管理记录。")
+        if errors:
+            parts.append("部分记录更新失败，请查看检查记录。")
+        return events, "".join(parts)
 
 
 def run_checks(manual, app_id=None):
